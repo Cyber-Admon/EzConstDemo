@@ -1,13 +1,16 @@
 import os
 import sqlite3
 import chromadb
+import threading  # <--- NEW: Needed for background tasks
 from chromadb.utils import embedding_functions
 from flask import Flask, request, Response
 from openai import OpenAI
+from twilio.rest import Client  # <--- NEW: Needed to send messages asynchronously
+from twilio.twiml.messaging_response import MessagingResponse
 from dotenv import load_dotenv
 from datetime import datetime 
 
-# --- NEW IMPORT ---
+# Import your existing voice handler
 from voice_handler import handle_voice_note
 
 # ==========================================
@@ -18,6 +21,11 @@ app = Flask(__name__)
 
 # Initialize OpenAI
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+# Initialize Twilio Client (REQUIRED for async replies)
+# You must add TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN to your .env file
+twilio_client = Client(os.getenv("TWILIO_ACCOUNT_SID"), os.getenv("TWILIO_AUTH_TOKEN"))
+twilio_number = 'whatsapp:+14155238886'  # Replace with your Twilio/Sandbox number
 
 # Initialize SQLite DB File
 DB_FILE = "ez_construction.db"
@@ -34,7 +42,7 @@ collection = chroma_client.get_or_create_collection(
 )
 
 # ==========================================
-# 2. RAG KNOWLEDGE BASE SETUP
+# 2. RAG KNOWLEDGE BASE SETUP (Unchanged)
 # ==========================================
 def populate_knowledge_base():
     if collection.count() > 0:
@@ -71,7 +79,7 @@ def retrieve_context(query_text):
     return "No specific info found."
 
 # ==========================================
-# 3. HELPER FUNCTIONS (DB Only)
+# 3. HELPER FUNCTIONS (DB Only - Unchanged)
 # ==========================================
 def init_db():
     with sqlite3.connect(DB_FILE) as conn:
@@ -117,7 +125,7 @@ def get_chat_history(phone, limit=12):
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 # ==========================================
-# 4. AI BRAIN
+# 4. AI BRAIN (Unchanged)
 # ==========================================
 def ask_ez_bot(user_phone, user_message):
     profile = get_user_profile(user_phone)
@@ -173,65 +181,100 @@ def ask_ez_bot(user_phone, user_message):
         return "I'm having a bit of trouble checking the schedule. Please call us directly at (786) 306-7900."
 
 # ==========================================
-# 5. FLASK SERVER ROUTES
+# 5. ASYNC WORKER (New Logic)
+# ==========================================
+def process_background_message(user_phone, user_message, num_media, media_url):
+    """
+    This runs in a background thread to prevent Twilio timeouts.
+    """
+    with app.app_context(): # Helper to ensure DB access works smoothly
+        
+        # --- 1. HANDLE VOICE NOTE ---
+        if num_media > 0 and media_url:
+            print("🎤 Voice Note Detected! Processing...")
+            try:
+                # Use your existing voice_handler logic
+                transcribed_text = handle_voice_note(media_url, client)
+                print(f"📝 Transcribed: {transcribed_text}")
+                
+                # Update the user message to be the text version
+                user_message = transcribed_text
+                
+                # Save as a user message in DB
+                save_chat(user_phone, "user", f"[Voice Message]: {user_message}")
+            except Exception as e:
+                print(f"❌ Transcription Error: {e}")
+                user_message = "(Unintelligible Audio)"
+        else:
+            # Standard Text - Save immediately
+            print(f"📩 {user_phone}: {user_message}")
+            save_chat(user_phone, "user", user_message)
+
+        # --- 2. GENERATE AI RESPONSE ---
+        raw_reply = ask_ez_bot(user_phone, user_message)
+        clean_reply = raw_reply
+
+        # --- 3. COMMAND PROCESSING ---
+        if "[SET_NAME:" in raw_reply:
+            try:
+                start = raw_reply.find("[SET_NAME:") + 10
+                end = raw_reply.find("]", start)
+                new_name = raw_reply[start:end].strip()
+                update_user_name(user_phone, new_name)
+                clean_reply = clean_reply.replace(f"[SET_NAME: {new_name}]", "")
+            except: pass
+
+        if "[SAVE_LEAD]" in raw_reply:
+            history = get_chat_history(user_phone, limit=10)
+            summary = " | ".join([m['content'] for m in history])
+            save_lead_details(user_phone, summary)
+            clean_reply = clean_reply.replace("[SAVE_LEAD]", "")
+
+        if "[SCHEDULE_MEETING]" in raw_reply:
+            clean_reply = clean_reply.replace("[SCHEDULE_MEETING]", "")
+            if "schedule" not in clean_reply.lower():
+                 clean_reply += "\n\n(Let's get that scheduled!)"
+
+        clean_reply = clean_reply.strip()
+        
+        # Save Assistant Message to DB
+        save_chat(user_phone, "assistant", clean_reply)
+
+        # --- 4. SEND MESSAGE VIA TWILIO API ---
+        # We cannot use 'return' here because the HTTP request is already over.
+        # We must push the message proactively.
+        try:
+            twilio_client.messages.create(
+                from_=twilio_number,
+                to=user_phone,
+                body=clean_reply
+            )
+            print("✅ Reply sent via API.")
+        except Exception as e:
+            print(f"❌ Twilio Send Error: {e}")
+
+# ==========================================
+# 6. FLASK SERVER ROUTES
 # ==========================================
 @app.route("/whatsapp", methods=['POST'])
 def whatsapp():
-    # Parse Twilio Request
-    user_phone = request.values.get('From', '').replace('whatsapp:', '')
-    
-    # --- CHECK FOR VOICE NOTE ---
+    # 1. Parse Data
+    user_phone = request.values.get('From', '')
+    user_message = request.values.get('Body', '').strip()
     num_media = int(request.values.get("NumMedia", 0))
     media_url = request.values.get("MediaUrl0")
-    
-    if num_media > 0 and media_url:
-        print("🎤 Voice Note Detected!")
-        
-        # --- CALL THE IMPORTED FUNCTION ---
-        # We pass 'client' so it can use your OpenAI connection
-        user_message = handle_voice_note(media_url, client)
-        
-        print(f"📝 Transcribed: {user_message}")
-        
-        # Save transcription to chat so AI remembers it
-        save_chat(user_phone, "user", f"[Voice Message]: {user_message}")
-    else:
-        # Standard Text
-        user_message = request.values.get('Body', '').strip()
-        print(f"📩 {user_phone}: {user_message}")
-        save_chat(user_phone, "user", user_message)
-    
-    # Generate AI Response (Sarah processes the transcribed text)
-    raw_reply = ask_ez_bot(user_phone, user_message)
-    clean_reply = raw_reply
 
-    # --- COMMAND PROCESSING ---
-    if "[SET_NAME:" in raw_reply:
-        try:
-            start = raw_reply.find("[SET_NAME:") + 10
-            end = raw_reply.find("]", start)
-            new_name = raw_reply[start:end].strip()
-            update_user_name(user_phone, new_name)
-            clean_reply = clean_reply.replace(f"[SET_NAME: {new_name}]", "")
-        except: pass
+    # 2. Start Background Thread
+    # We pass all necessary data to the worker function
+    thread = threading.Thread(
+        target=process_background_message, 
+        args=(user_phone, user_message, num_media, media_url)
+    )
+    thread.start()
 
-    if "[SAVE_LEAD]" in raw_reply:
-        history = get_chat_history(user_phone, limit=10)
-        summary = " | ".join([m['content'] for m in history])
-        save_lead_details(user_phone, summary)
-        clean_reply = clean_reply.replace("[SAVE_LEAD]", "")
-
-    if "[SCHEDULE_MEETING]" in raw_reply:
-        clean_reply = clean_reply.replace("[SCHEDULE_MEETING]", "")
-        if "schedule" not in clean_reply.lower():
-             clean_reply += "\n\n(Let's get that scheduled!)"
-
-    clean_reply = clean_reply.strip()
-    
-    # Save Assistant Message
-    save_chat(user_phone, "assistant", clean_reply)
-    
-    return Response(f"<Response><Message>{clean_reply}</Message></Response>", mimetype='application/xml')
+    # 3. Return "200 OK" Immediately
+    # This keeps Twilio happy and prevents the timeout/crash.
+    return str(MessagingResponse())
 
 if __name__ == "__main__":
     init_db()
