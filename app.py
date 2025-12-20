@@ -5,7 +5,10 @@ from chromadb.utils import embedding_functions
 from flask import Flask, request, Response
 from openai import OpenAI
 from dotenv import load_dotenv
-from datetime import datetime  # Added to track today's date
+from datetime import datetime 
+
+# --- NEW IMPORT ---
+from voice_handler import handle_voice_note
 
 # ==========================================
 # 1. CONFIGURATION
@@ -34,9 +37,6 @@ collection = chroma_client.get_or_create_collection(
 # 2. RAG KNOWLEDGE BASE SETUP
 # ==========================================
 def populate_knowledge_base():
-    """
-    Loads company data into the vector database if it's empty.
-    """
     if collection.count() > 0:
         print("✅ Knowledge base already loaded.")
         return
@@ -62,9 +62,6 @@ def populate_knowledge_base():
     print(f"✅ Successfully indexed {len(documents)} documents.")
 
 def retrieve_context(query_text):
-    """
-    Searches the database for the 3 most relevant facts.
-    """
     results = collection.query(
         query_texts=[query_text],
         n_results=3
@@ -74,7 +71,7 @@ def retrieve_context(query_text):
     return "No specific info found."
 
 # ==========================================
-# 3. SQLITE DATABASE HELPERS (User Memory)
+# 3. HELPER FUNCTIONS (DB Only)
 # ==========================================
 def init_db():
     with sqlite3.connect(DB_FILE) as conn:
@@ -93,9 +90,7 @@ def get_user_profile(phone):
         cur = conn.cursor()
         cur.execute("SELECT name FROM users WHERE phone = ?", (phone,))
         user_row = cur.fetchone()
-        
-        if user_row:
-            return {"name": user_row["name"]}
+        if user_row: return {"name": user_row["name"]}
         else:
             conn.execute("INSERT INTO users (phone, name) VALUES (?, ?)", (phone, "Unknown"))
             conn.commit()
@@ -113,16 +108,16 @@ def save_chat(phone, role, content):
     with sqlite3.connect(DB_FILE) as conn:
         conn.execute("INSERT INTO chats (phone, role, content) VALUES (?, ?, ?)", (phone, role, content))
 
-def get_chat_history(phone, limit=12): # Increased limit to remember more context
+def get_chat_history(phone, limit=12):
     with sqlite3.connect(DB_FILE) as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
-        cur.execute("SELECT role, content FROM chats WHERE phone = ? ORDER BY id ASC", (phone,))
+        cur.execute("SELECT role, content FROM chats WHERE phone = ? ORDER BY id DESC LIMIT ?", (phone, limit))
         rows = cur.fetchall()
-        return [{"role": r["role"], "content": r["content"]} for r in rows][-limit:]
+        return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 # ==========================================
-# 4. AI BRAIN (Consultant Logic)
+# 4. AI BRAIN
 # ==========================================
 def ask_ez_bot(user_phone, user_message):
     profile = get_user_profile(user_phone)
@@ -130,11 +125,10 @@ def ask_ez_bot(user_phone, user_message):
     current_name = profile['name']
     today_date = datetime.now().strftime("%A, %B %d, %Y")
     
-    # 1. RETRIEVE RELEVANT INFO (RAG)
+    # RAG Retrieval
     relevant_knowledge = retrieve_context(user_message)
     print(f"🔍 RAG Context for '{user_message}':\n{relevant_knowledge}\n")
 
-    # 2. CONSTRUCT SYSTEM PROMPT
     system_prompt = f"""
     You are 'Sarah', a Senior Project Consultant at EZ Construction in Miami, FL.
     TODAY'S DATE: {today_date}
@@ -148,11 +142,11 @@ def ask_ez_bot(user_phone, user_message):
     Your goal is to qualify the lead, but you must feel like a human conversation.
 
     CONSULTATION GUIDELINES (FOLLOW STRICTLY):
-    1. **ACTIVE LISTENING**: If the user shares a detail (e.g., "I want a pool"), you MUST acknowledge it first (e.g., "A pool would be a fantastic addition!") BEFORE asking your next question.
-    2. **ONE QUESTION RULE**: Never ask more than ONE question at a time. Do not overwhelm the user.
-    3. **ANSWER FIRST**: If the user asks a question (e.g., "What do you do?", "Where are you located?"), ANSWER IT DIRECTLY. Do not ignore it to push your agenda.
-    4. **SOFT CLOSING**: Try to schedule a meeting ("Would you be open to a site visit?"), but if the user says "No" or "Chat first", IMMEDIATELY respect that and continue the consultation via text.
-    5. **CLARITY**: If the user asks to "break it down" or says they are overwhelmed, apologize and switch to asking simple, single questions.
+    1. **ACTIVE LISTENING**: If the user shares a detail, acknowledge it first.
+    2. **ONE QUESTION RULE**: Never ask more than ONE question at a time.
+    3. **ANSWER FIRST**: If the user asks a question, ANSWER IT DIRECTLY.
+    4. **SOFT CLOSING**: Try to schedule a meeting, but respect "No".
+    5. **CLARITY**: Keep it simple.
 
     CRITICAL KNOWLEDGE ENFORCEMENT:
     - If asked "What do you do?", list: Remodeling, New Construction, Roofing, Concrete, Outdoor.
@@ -160,8 +154,8 @@ def ask_ez_bot(user_phone, user_message):
 
     COMMANDS (Output these ALONE if the condition is met):
     - [SET_NAME: <Name>]
-    - [SAVE_LEAD] (Trigger this when you have gathered: Project Type + Timeline/Budget)
-    - [SCHEDULE_MEETING] (Trigger this ONLY if the user explicitly agrees to a date/time or visit)
+    - [SAVE_LEAD]
+    - [SCHEDULE_MEETING]
     """
 
     messages = [{"role": "system", "content": system_prompt}] + history + [{"role": "user", "content": user_message}]
@@ -171,7 +165,7 @@ def ask_ez_bot(user_phone, user_message):
             model="gpt-4o",
             messages=messages, 
             max_tokens=250,
-            temperature=0.6 # Slightly higher for flow
+            temperature=0.6
         )
         return completion.choices[0].message.content
     except Exception as e:
@@ -185,14 +179,29 @@ def ask_ez_bot(user_phone, user_message):
 def whatsapp():
     # Parse Twilio Request
     user_phone = request.values.get('From', '').replace('whatsapp:', '')
-    user_message = request.values.get('Body', '').strip()
     
-    print(f"📩 {user_phone}: {user_message}")
-
-    # Save User Message
-    save_chat(user_phone, "user", user_message)
+    # --- CHECK FOR VOICE NOTE ---
+    num_media = int(request.values.get("NumMedia", 0))
+    media_url = request.values.get("MediaUrl0")
     
-    # Generate AI Response
+    if num_media > 0 and media_url:
+        print("🎤 Voice Note Detected!")
+        
+        # --- CALL THE IMPORTED FUNCTION ---
+        # We pass 'client' so it can use your OpenAI connection
+        user_message = handle_voice_note(media_url, client)
+        
+        print(f"📝 Transcribed: {user_message}")
+        
+        # Save transcription to chat so AI remembers it
+        save_chat(user_phone, "user", f"[Voice Message]: {user_message}")
+    else:
+        # Standard Text
+        user_message = request.values.get('Body', '').strip()
+        print(f"📩 {user_phone}: {user_message}")
+        save_chat(user_phone, "user", user_message)
+    
+    # Generate AI Response (Sarah processes the transcribed text)
     raw_reply = ask_ez_bot(user_phone, user_message)
     clean_reply = raw_reply
 
@@ -204,8 +213,7 @@ def whatsapp():
             new_name = raw_reply[start:end].strip()
             update_user_name(user_phone, new_name)
             clean_reply = clean_reply.replace(f"[SET_NAME: {new_name}]", "")
-        except:
-            pass
+        except: pass
 
     if "[SAVE_LEAD]" in raw_reply:
         history = get_chat_history(user_phone, limit=10)
@@ -223,14 +231,10 @@ def whatsapp():
     # Save Assistant Message
     save_chat(user_phone, "assistant", clean_reply)
     
-    # Return TwiML (XML) to Twilio
     return Response(f"<Response><Message>{clean_reply}</Message></Response>", mimetype='application/xml')
 
-# ==========================================
-# 6. MAIN EXECUTION
-# ==========================================
 if __name__ == "__main__":
-    init_db()               # Create SQLite tables
-    populate_knowledge_base() # Load RAG data
+    init_db()
+    populate_knowledge_base()
     print("🚀 Server is running on Port 5000...")
     app.run(host="0.0.0.0", port=5000)
